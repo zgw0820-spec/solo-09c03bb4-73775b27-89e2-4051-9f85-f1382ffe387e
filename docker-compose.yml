@@ -51,6 +51,10 @@ services:
       SLAVE_ADMIN_URL: "http://slave:8081"
       # 合读短窗(毫秒); 窗内重叠/相邻读合并, 窗内写作为屏障
       COALESCE_WINDOW_MS: "20"
+      # 可延后读配置(按 Unit ID 指定可延后寄存器闭区间; 留空关闭, 沿用原写屏障)
+      # 语法: "unit:lo-hi,lo-hi;unit:lo-hi"; 短窗内 FC06 到达时, 同站、整段落入
+      # 配置范围且避开写入地址的先到 FC03 可延后到写之后; 能搭必读合读的仍在写前取数
+      GATEWAY_DEFER_READ_RANGES: "1:40-59,80-99"
       # /trial/* 由 API 进程内的 Modbus 客户端回连本机网关
       TRIAL_GATEWAY_HOST: "127.0.0.1"
       TRIAL_GATEWAY_PORT: "5020"

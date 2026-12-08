@@ -144,12 +144,35 @@ def slave_call_seq(order: list[dict[str, Any]]) -> list[tuple[str, int, int]]:
 
 def verify_accept_order_invariants(suite: Suite, events: list[dict[str, Any]],
                                    title_prefix: str) -> None:
-    """按网关接单 seq 核对写屏障语义(事件因果顺序)。"""
+    """按网关接单 seq 核对写屏障语义(事件因果顺序), 感知可延后读。
+
+    - 普通读(seq<写): 所有上游/回送事件必须早于写派发;
+    - 被分类为可延后的读(seq<写): 要么搭车在写前全部完成, 要么首个上游派发
+      晚于写应答; 写派发与写应答之间不允许有它的任何事件;
+    - 后到读(seq>写): 首个上游派发必须晚于写应答。
+    """
     accepts = [e for e in events if e.get("kind") == "accept"]
     seqs = [e["seq"] for e in accepts]
     if not seqs:
         suite.check(False, f"{title_prefix} 存在 accept 事件")
         return
+
+    # 屏障写 seq -> 该屏障下被标记可延后的读 seq 集合
+    deferred_map: dict[int, set[int]] = {}
+    for e in events:
+        if e.get("kind") == "defer_read_classification":
+            deferred_map[e["barrier_seq"]] = set(e.get("deferred_seqs") or [])
+    # 实际搭车(写前随必读合读完成)的读 seq 集合
+    hitchhiked_seqs: set[int] = set()
+    for e in events:
+        if e.get("kind") == "coalesced_upstream_read" and e.get("hitchhiker_seqs"):
+            hitchhiked_seqs.update(e["hitchhiker_seqs"])
+    # 写前合读 02 被暂缓、拆读留到写后的读 seq 集合
+    held_split_seqs: set[int] = set()
+    for e in events:
+        if (e.get("kind") == "coalesce_illegal_address_split"
+                and e.get("pre_barrier") is True):
+            held_split_seqs.update(e.get("split_held_seqs") or [])
 
     def ids_for_read(seq: int) -> list[int]:
         ids: list[int] = []
@@ -165,12 +188,25 @@ def verify_accept_order_invariants(suite: Suite, events: list[dict[str, Any]],
                     ids.append(e["id"])
         return ids
 
+    def first_dispatch_id(seq: int) -> int | None:
+        ds = [
+            e["id"] for e in events
+            if e.get("kind") in ("coalesced_upstream_read", "split_upstream_read")
+            and (
+                (e.get("kind") == "coalesced_upstream_read"
+                 and seq in (e.get("member_seqs") or []))
+                or (e.get("kind") == "split_upstream_read" and e.get("seq") == seq)
+            )
+        ]
+        return min(ds) if ds else None
+
     writes = [e for e in events if e.get("kind") == "dispatch_write"]
     all_ok = True
     detail = []
     for w in writes:
         wseq = w["seq"]
         wid = w["id"]
+        held = deferred_map.get(wseq, set())
         comp = [e for e in events if e.get("kind") in
                 ("upstream_write_ok", "upstream_write_exception", "upstream_write_failed")
                 and e.get("seq") == wseq]
@@ -185,31 +221,51 @@ def verify_accept_order_invariants(suite: Suite, events: list[dict[str, Any]],
             rids = ids_for_read(rseq)
             if not rids:
                 continue
+            first_dispatch = first_dispatch_id(rseq)
             if rseq < wseq:
-                # 先到的读: 其所有上游/回送事件必须早于写派发
-                if max(rids) >= wid:
+                if rseq in held:
+                    # 可延后读: 三种合法形态
+                    #  (a) 搭车合读成功, 写前全部完成;
+                    #  (b) 搭车合读 02 被暂缓: 写前只有合读, 首个拆读晚于写应答;
+                    #  (c) 未搭车: 首个上游派发晚于写应答。
+                    if max(rids) < wid:
+                        if rseq not in hitchhiked_seqs:
+                            all_ok = False
+                            detail.append(
+                                f"可延后读 seq={rseq} 写前完成但未见 hitchhiker 标记")
+                        continue
+                    if rseq in held_split_seqs:
+                        # 合读(写前) + 拆读(写后): 首个拆读派发必须晚于写应答
+                        split_dispatch = [
+                            e["id"] for e in events
+                            if e.get("kind") == "split_upstream_read"
+                            and e.get("seq") == rseq
+                        ]
+                        if split_dispatch and min(split_dispatch) > wok_id:
+                            continue
+                        all_ok = False
+                        detail.append(
+                            f"暂缓读 seq={rseq} 的写后拆读未晚于写应答"
+                            f"(拆读={split_dispatch}, 写应答={wok_id})")
+                    elif first_dispatch is not None and first_dispatch > wok_id:
+                        continue
+                    else:
+                        all_ok = False
+                        detail.append(
+                            f"可延后读 seq={rseq} 未搭车且事件插入写区间"
+                            f"(派发={first_dispatch}, 写派发={wid}, 写应答={wok_id})")
+                elif max(rids) >= wid:
+                    # 普通先到读: 其所有上游/回送事件必须早于写派发
                     all_ok = False
                     detail.append(
                         f"读 seq={rseq}(事件max={max(rids)}) 晚于写 seq={wseq} 派发(id={wid})")
             else:
                 # 后到的读: 其首个上游派发必须晚于写应答
-                first_dispatch = min(
-                    e["id"] for e in events
-                    if e.get("kind") in ("coalesced_upstream_read", "split_upstream_read")
-                    and (
-                        (e.get("kind") == "coalesced_upstream_read" and rseq in (e.get("member_seqs") or []))
-                        or (e.get("kind") == "split_upstream_read" and e.get("seq") == rseq)
-                    )
-                ) if any(
-                    (e.get("kind") == "coalesced_upstream_read" and rseq in (e.get("member_seqs") or []))
-                    or (e.get("kind") == "split_upstream_read" and e.get("seq") == rseq)
-                    for e in events
-                ) else None
                 if first_dispatch is not None and first_dispatch <= wok_id:
                     all_ok = False
                     detail.append(
                         f"后到读 seq={rseq}(派发id={first_dispatch}) 早于写 seq={wseq} 应答(id={wok_id})")
-    suite.check(all_ok, f"{title_prefix} 接单顺序屏障不变量(先读先完成/后读等写应答)",
+    suite.check(all_ok, f"{title_prefix} 接单顺序屏障不变量(先读先完成/可延后让行/后读等写应答)",
                 "; ".join(detail))
 
 
@@ -467,6 +523,190 @@ async def run_inproc() -> int:
         suite.check(exception_code(r7b[0][2]) is None and read_data(r7b[0][2]) == [51],
                     "清空非法区间后 addr=50 可读且值=51")
 
+        # T8: 可延后读(写提前)特性 —— 独立网关实例
+        # defer: unit1=[40,59]∪[80,99](两段独立), unit2=[10,20]
+        suite.section("T8 写提前: 可延后读让行 FC06 / 搭车 / 02 写前只拆必读")
+        from app.gateway import GatewayServer as _GW, parse_defer_ranges
+        defer_cfg = parse_defer_ranges("1:40-59,80-99;2:10-20")
+        suite.check(
+            defer_cfg == {1: [(40, 59), (80, 99)], 2: [(10, 20)]},
+            "T8.0 parse_defer_ranges 解析多 Unit 多区间(相交才合并, 相邻段独立)",
+            f"got={defer_cfg}",
+        )
+        suite.check(parse_defer_ranges("  ") == {}, "空配置解析为 {}(特性关闭)")
+        suite.check(
+            parse_defer_ranges("1:10-20,15-30") == {1: [(10, 30)]},
+            "相交区间自动合并为一个闭段",
+        )
+        GW2_PORT = int(os.getenv("SELFTEST_GW2_PORT", "15021"))
+        gw2 = _GW("127.0.0.1", GW2_PORT, "127.0.0.1", SLAVE_PORT,
+                  window_ms=25.0, defer_ranges=defer_cfg)
+        await gw2.start()
+        await asyncio.sleep(0.2)
+        try:
+            state.reset_demo()
+            state.set_illegal_ranges([])  # T8a 全合法, 纯验证让行/搭车
+            state.clear_order()
+            marker = gw2.events.last_id()
+            ops_t8a = [
+                {"op": "read", "addr": 40, "qty": 8, "label": "D1-延后40-47"},
+                {"op": "read", "addr": 80, "qty": 4, "label": "D2-延后80-83"},
+                {"op": "read", "addr": 20, "qty": 4, "label": "N1-必读20-23"},
+                {"op": "read", "addr": 56, "qty": 4, "label": "H1-延后56-59"},
+                {"op": "read", "addr": 60, "qty": 4, "label": "N2-必读相邻60-63"},
+                {"op": "write", "addr": 300, "value": 0x77AA, "label": "W1-写300"},
+                {"op": "read", "addr": 84, "qty": 4, "label": "D3-写后读84-87"},
+            ]
+            r8a = await run_pipelined("127.0.0.1", GW2_PORT, ops_t8a)
+            await asyncio.sleep(0.1)
+            order8a = state.get_order()
+            ev8a = gw2.events.since(marker)
+            expected8a = [
+                ("read", 20, 4),     # N1 必读
+                ("read", 56, 8),     # H1(延后)搭 N2 相邻合读 [56,64)
+                ("write", 300, 0x77AA),  # 写提前: D1/D2 尚未上游
+                ("read", 40, 8),     # 写后补 D1
+                ("read", 80, 4),     # D2 写后批次(窗在写处关闭, D3 属下一窗)
+                ("read", 84, 4),     # D3 写后到达, 独立批次
+            ]
+            actual8a = slave_call_seq(order8a)
+            suite.check(actual8a == expected8a,
+                        "T8a 从站实收: 必读+搭车 -> 写提前 -> 写后补齐延后读",
+                        f"expected={expected8a}\n         actual={actual8a}")
+            by8a = {r.label: r for r in r8a}
+            suite.check(by8a["D1-延后40-47"].ok
+                        and by8a["D1-延后40-47"].data == [a + 1 for a in range(40, 48)],
+                        "D1 延后读写后取数正确")
+            suite.check(by8a["H1-延后56-59"].ok
+                        and by8a["H1-延后56-59"].data == [a + 1 for a in range(56, 60)],
+                        "H1 搭车必读在写前合读中取数正确")
+            suite.check(by8a["N1-必读20-23"].ok and by8a["W1-写300"].ok
+                        and by8a["D3-写后读84-87"].ok, "全部客户端请求均成功(原 TID 回带)")
+            cls8a = [e for e in ev8a if e.get("kind") == "defer_read_classification"]
+            suite.check(bool(cls8a) and cls8a[0]["deferred_seqs"]
+                        and cls8a[0]["required_seqs"],
+                        "T8a 事件记录 defer_read_classification(必读/延后分组)",
+                        json.dumps(cls8a, ensure_ascii=False))
+            hitch = [e for e in ev8a if e.get("kind") == "coalesced_upstream_read"
+                     and e.get("hitchhiker_seqs")]
+            suite.check(bool(hitch) and hitch[0]["addr"] == 56
+                        and len(hitch[0]["hitchhiker_seqs"]) == 1,
+                        "T8a 搭车合读事件带 hitchhiker_seqs",
+                        json.dumps(hitch, ensure_ascii=False))
+            verify_accept_order_invariants(suite, ev8a, "T8a")
+            check_trace_matches_slave(suite, ev8a, order8a, "T8a")
+
+            # T8b: 合读 02 且组件内同时有必读/延后成员 -> 写前只拆必读, 延后写后再拆
+            suite.section("T8b 合读 02: 写前只拆必读, 延后成员写后拆")
+            state.reset_demo()
+            state.set_illegal_ranges([(48, 51)])
+            state.clear_order()
+            marker = gw2.events.last_id()
+            ops_t8b = [
+                {"op": "read", "addr": 40, "qty": 8, "label": "D1-延后40-47"},
+                {"op": "read", "addr": 48, "qty": 4, "label": "D2-延后含非法48-51"},
+                {"op": "read", "addr": 52, "qty": 8, "label": "D3-延后52-59"},
+                {"op": "read", "addr": 60, "qty": 4, "label": "N1-必读60-63(范围外,与延后段相邻)"},
+                {"op": "write", "addr": 300, "value": 0x3344, "label": "W1-写300"},
+                {"op": "read", "addr": 5, "qty": 2, "label": "R-写后读5-6"},
+            ]
+            r8b = await run_pipelined("127.0.0.1", GW2_PORT, ops_t8b)
+            await asyncio.sleep(0.1)
+            order8b = state.get_order()
+            ev8b = gw2.events.since(marker)
+            expected8b = [
+                ("read", 40, 24),    # 写前组件 [40,64): D1..D3 延后 + N1 必读, 合读含非法 -> 02
+                ("read", 60, 4),     # 写前只拆必读 N1(成功)
+                ("write", 300, 0x3344),
+                ("read", 40, 20),    # 写后 D1..D3 重新合读 [40,60), 仍含非法 -> 02
+                ("read", 40, 8),     # 写后拆 D1(成功)
+                ("read", 48, 4),     # 写后拆 D2(仍 02)
+                ("read", 52, 8),     # 写后拆 D3(成功)
+                ("read", 5, 2),      # 写之后到达的读, 写应答后才派发
+            ]
+            actual8b = slave_call_seq(order8b)
+            suite.check(actual8b == expected8b,
+                        "T8b 从站实收: 合读02 -> 写前仅拆必读 -> 写 -> 写后拆延后",
+                        f"expected={expected8b}\n         actual={actual8b}")
+            split_ev = [e for e in ev8b if e.get("kind") == "coalesce_illegal_address_split"]
+            suite.check(bool(split_ev) and split_ev[0].get("pre_barrier") is True
+                        and split_ev[0].get("split_held_seqs") == [7, 8, 9]
+                        and split_ev[0].get("split_now_seqs") == [10],
+                        "T8b 拆读事件区分 split_now_seqs(必读) 与 split_held_seqs(延后)",
+                        json.dumps(split_ev, ensure_ascii=False))
+            by8b = {r.label: r for r in r8b}
+            suite.check(by8b["N1-必读60-63(范围外,与延后段相邻)"].ok
+                        and by8b["N1-必读60-63(范围外,与延后段相邻)"].data
+                        == [a + 1 for a in range(60, 64)],
+                        "必读 N1 写前拆读取数正确")
+            suite.check(by8b["D1-延后40-47"].ok
+                        and by8b["D1-延后40-47"].data == [a + 1 for a in range(40, 48)],
+                        "延后 D1 写后拆读取数正确")
+            suite.check(not by8b["D2-延后含非法48-51"].ok
+                        and by8b["D2-延后含非法48-51"].exception_code == 2,
+                        "延后 D2 写后拆读仍回 02")
+            suite.check(by8b["D3-延后52-59"].ok, "延后 D3 写后拆读成功")
+            suite.check(by8b["R-写后读5-6"].ok, "T8b 写之后到达的读正常回送")
+            verify_accept_order_invariants(suite, ev8b, "T8b")
+            check_trace_matches_slave(suite, ev8b, order8b, "T8b")
+
+            # T8c: 分类规则 —— 跨 Unit / 覆盖写地址 / 部分落范围 均不得延后
+            suite.section("T8c 可延后判定三条件(同站/整段在范围/避开写地址)")
+            sched = gw2.scheduler
+            def req(seq, unit, addr, qty, fc=3):
+                from app.gateway import ClientRequest
+                return ClientRequest(seq=seq, conn_id=1, writer=None,  # type: ignore[arg-type]
+                                     write_lock=None,  # type: ignore[arg-type]
+                                     tid=seq, unit=unit, fc=fc, addr=addr, qty=qty)
+            w = req(99, 1, 50, 0, fc=6); w.value = 0x1234
+            suite.check(sched.is_deferrable(req(1, 1, 40, 8), w) is True,
+                        "同站+整段在[40,59]+不覆盖写地址 => 可延后")
+            suite.check(sched.is_deferrable(req(2, 2, 10, 4), w) is False,
+                        "跨 Unit(Unit2 vs 写 Unit1) => 不可延后")
+            w_cover = req(98, 1, 50, 0, fc=6); w_cover.value = 0x1234
+            suite.check(sched.is_deferrable(req(3, 1, 48, 4), w_cover) is False,
+                        "读区间覆盖写入地址 50 => 不可延后")
+            suite.check(sched.is_deferrable(req(4, 1, 55, 8), w) is False,
+                        "区间 [55,63) 部分落出配置范围 => 不可延后")
+            suite.check(sched.is_deferrable(req(5, 1, 70, 4), w) is False,
+                        "区间 [70,74) 完全不在配置范围 => 不可延后")
+            w_u3 = req(97, 2, 25, 0, fc=6); w_u3.value = 1
+            suite.check(sched.is_deferrable(req(6, 2, 12, 4), w_u3) is True,
+                        "Unit2 自己的范围 [10,20] 对 Unit2 的写(写地址不被覆盖)可延后")
+
+            # T8d: 未配置 defer 的默认网关(T1..T7 使用的 gw)仍保持原写屏障:
+            #      窗内所有读都在写之前完成
+            suite.section("T8d 默认配置(无 defer)沿用原写屏障")
+            state.reset_demo()
+            state.set_illegal_ranges([])
+            state.clear_order()
+            marker = gw.events.last_id()
+            ops_t8d = [
+                {"op": "read", "addr": 40, "qty": 8, "label": "A"},
+                {"op": "read", "addr": 48, "qty": 4, "label": "B"},
+                {"op": "write", "addr": 300, "value": 0x5566, "label": "W"},
+                {"op": "read", "addr": 80, "qty": 4, "label": "C"},
+            ]
+            r8d = await run_pipelined("127.0.0.1", GW_PORT, ops_t8d)
+            await asyncio.sleep(0.1)
+            order8d = state.get_order()
+            ev8d = gw.events.since(marker)
+            expected8d = [
+                ("read", 40, 12),   # A+B 相邻合读, 写前完成
+                ("write", 300, 0x5566),
+                ("read", 80, 4),    # 写后到达的读
+            ]
+            suite.check(slave_call_seq(order8d) == expected8d,
+                        "T8d 无 defer 配置: 先到读全部先于写(原屏障语义不变)",
+                        f"actual={slave_call_seq(order8d)}")
+            suite.check(all(r.ok for r in r8d), "T8d 全部请求成功")
+            suite.check(not any(e.get("kind") == "defer_read_classification" for e in ev8d),
+                        "T8d 未产生任何 defer_read_classification 事件")
+            verify_accept_order_invariants(suite, ev8d, "T8d")
+            check_trace_matches_slave(suite, ev8d, order8d, "T8d")
+        finally:
+            await gw2.stop()
+
     finally:
         await gw.stop()
         slave_server.close()
@@ -553,6 +793,35 @@ async def run_http(api_base: str, gw_host: str, gw_port: int) -> int:
                 "POST /trial/read 正常")
     w = http_json(f"{api_base}/trial/write", {"addr": 200, "value": 42}, method="POST")
     suite.check(w["results"][0]["ok"], "POST /trial/write 正常")
+
+    suite.section("H7 写提前 /trial/defer-demo(可延后读让行 + 搭车 + 02 拆读)")
+    health2 = http_json(f"{api_base}/health")
+    defer_enabled = bool(health2.get("defer_read_enabled"))
+    if not defer_enabled:
+        suite.check(False, "网关已配置 GATEWAY_DEFER_READ_RANGES(特性开启)",
+                    json.dumps(health2.get("defer_read_ranges"), ensure_ascii=False))
+    else:
+        dd = http_json(f"{api_base}/trial/defer-demo",
+                       {"configure_slave": True, "mode": "pipelined"})
+        dchecks = dd.get("checks", {})
+        suite.check(all(dchecks.values()),
+                    f"defer-demo 全部核对通过: {dchecks}",
+                    json.dumps(dd.get("results"), ensure_ascii=False)[:1200])
+        dorder = dd.get("slave_order", {}).get("order", [])
+        dev = dd.get("gateway_events", [])
+        expected_defer = [
+            ("read", 20, 4), ("read", 56, 8), ("write", 300, 0x77AA),
+            ("read", 40, 12), ("read", 40, 8), ("read", 48, 4),
+            ("read", 80, 4),
+        ]
+        suite.check(slave_call_seq(dorder) == expected_defer,
+                    "defer-demo 从站实收: 必读/搭车 -> 写提前 -> 写后补齐(含02拆读)",
+                    f"actual={slave_call_seq(dorder)}")
+        suite.check(any(e.get("kind") == "defer_read_classification" for e in dev)
+                    and any(e.get("kind") == "deferred_read_dispatch" for e in dev),
+                    "事件流含 defer_read_classification / deferred_read_dispatch")
+        verify_accept_order_invariants(suite, dev, "H7")
+        check_trace_matches_slave(suite, dev, dorder, "H7")
 
     return suite.summary()
 

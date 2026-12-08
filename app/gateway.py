@@ -1,4 +1,4 @@
-"""Modbus TCP 网关: 只转发 FC03/FC06, 带短窗合读与非法地址拆读。
+"""Modbus TCP 网关: 只转发 FC03/FC06, 带短窗合读、写屏障、可延后读与非法地址拆读。
 
 接单顺序与派发语义(本模块的核心约定):
 1. 每个下游请求在网关读循环中按字节到达顺序分配单调递增 seq, 进入唯一队列。
@@ -12,7 +12,14 @@
      重发: 能单读成功的请求照常取数, 确实非法的请求把 02 回给对应客户端。
    - 只有整批读(含拆读重试)全部落地后, 才派发屏障写; 写的应答回来后才继续
      处理队列中更晚的请求(包括写之后到达的读)。
-3. 上游同一时刻只有一个在飞事务(ModbusTcpClient 内置锁 + 调度串行),
+3. 可延后读(写提前)语义, 由 defer_ranges 按 Unit ID 配置寄存器闭区间:
+   短窗内收到 FC06 时, 先到的 FC03 只有同时满足"同站(Unit 相同)、整段落于
+   配置范围内、区间避开写入地址"三个条件才允许延后到写之后; 其余读仍是写前
+   必须完成的读。可延后读若与必读读同属一个合读组件(重叠/相邻), 则搭车在
+   同一次上游合读里于写前取数; 否则写前不派发, 在写应答/异常回来后再补齐。
+   合读报 02 时, 写前只对必读读拆读; 被延后的成员留到写后批次再拆。
+   defer_ranges 为空(默认)时本特性完全关闭, 行为与原写屏障一致。
+4. 上游同一时刻只有一个在飞事务(ModbusTcpClient 内置锁 + 调度串行),
    因此本地从站/真实 PLC 看到的实收顺序就是网关派发顺序, 可被 /slave/order 核对。
 """
 
@@ -31,6 +38,7 @@ from .modbus import (
     EXC_ILLEGAL_DATA_ADDRESS,
     EXC_ILLEGAL_DATA_VALUE,
     EXC_ILLEGAL_FUNCTION,
+    EXC_SLAVE_DEVICE_FAILURE,
     FC_READ_HOLDING,
     FC_WRITE_SINGLE,
     MAX_READ_REGS,
@@ -46,6 +54,60 @@ from .modbus import (
 
 # 下游 FC03 请求数量合法范围
 MIN_QTY = 1
+
+
+def parse_defer_ranges(text: str) -> dict[int, list[tuple[int, int]]]:
+    """解析"按 Unit ID 指定可延后读寄存器范围"的配置文本。
+
+    语法(分号分隔多条, 单元内逗号分隔多个闭区间):
+        "unit:lo-hi,lo-hi;unit:lo-hi;unit:single"
+    例: "1:40-59,80-99;2:100-200" 表示 Unit 1 的 [40,59]/[80,99] 闭区间
+        与 Unit 2 的 [100,200] 闭区间内的读可在屏障写前延后。
+    空串/纯空白返回 {} —— 特性关闭, 沿用原写屏障语义。
+    区间端点为寄存器地址, 合法范围 0..65535; 同单元区间自动排序并合并相交段。
+    """
+    out: dict[int, list[tuple[int, int]]] = {}
+    if not text or not text.strip():
+        return out
+    for clause in text.split(";"):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if ":" not in clause:
+            raise ValueError(
+                f"defer range 配置缺少 'unit:' 前缀: {clause!r}"
+            )
+        unit_text, ranges_text = clause.split(":", 1)
+        unit = int(unit_text.strip())
+        if not 0 <= unit <= 255:
+            raise ValueError(f"defer range Unit ID 越界(0..255): {unit}")
+        parsed: list[tuple[int, int]] = []
+        for part in ranges_text.replace("..", "-").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            else:
+                lo = hi = int(part)
+            if lo > hi:
+                lo, hi = hi, lo
+            if not (0 <= lo <= 65535 and 0 <= hi <= 65535):
+                raise ValueError(f"defer range 寄存器地址越界: {part!r}")
+            parsed.append((lo, hi))
+        if parsed:
+            parsed.sort()
+            merged: list[tuple[int, int]] = []
+            for lo, hi in parsed:
+                # 仅相交才合并; 相邻段(lo == 上一段 hi+1)保持独立, 避免把
+                # 配置中刻意分开的段意外并成一个大段
+                if merged and lo <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+                else:
+                    merged.append((lo, hi))
+            out[unit] = merged
+    return out
 
 
 @dataclass
@@ -192,14 +254,56 @@ class CoalescingScheduler:
         *,
         window_ms: float = 20.0,
         max_regs: int = MAX_READ_REGS,
+        defer_ranges: dict[int, list[tuple[int, int]]] | None = None,
     ):
         self.upstream = upstream
         self.events = events
         self.window = max(0.0, window_ms / 1000.0)
         self.max_regs = max_regs
+        # unit -> 可延后读闭区间列表(已排序合并); 为空字典 => 特性关闭
+        self.defer_ranges: dict[int, list[tuple[int, int]]] = {
+            int(u): [tuple(r) for r in rs] for u, rs in (defer_ranges or {}).items()
+        }
         self.queue: asyncio.Queue[ClientRequest] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
+
+    def is_deferrable(self, req: ClientRequest, write: ClientRequest) -> bool:
+        """短窗内 FC06 屏障下, 先到的 FC03 是否允许延后到写之后。
+
+        三个条件须同时成立:
+        1. 同站: 读请求 Unit ID 与写请求 Unit ID 相同;
+        2. 整段可延后: 读区间 [addr, addr+qty) 的每个寄存器都落在该 Unit
+           配置的某个可延后闭区间内;
+        3. 避开写入地址: 读区间不覆盖写地址(覆盖则该读必须在写前完成)。
+        """
+        if req.unit != write.unit:
+            return False
+        ranges = self.defer_ranges.get(req.unit)
+        if not ranges:
+            return False
+        lo, hi = req.addr, req.addr + req.qty - 1  # 闭区间端点
+        if write.addr in range(req.addr, req.addr + req.qty):
+            return False
+        for rlo, rhi in ranges:
+            if rlo <= lo and hi <= rhi:
+                return True
+        return False
+
+    def classify_batch(
+        self, batch: list[ClientRequest], barrier_write: ClientRequest | None
+    ) -> tuple[list[ClientRequest], list[ClientRequest]]:
+        """把一批读拆成 (写前必读读, 可延后读)。
+
+        无屏障写或未配置可延后范围时, 全部为必读, 行为与原写屏障一致。
+        """
+        if barrier_write is None or not self.defer_ranges:
+            return list(batch), []
+        required: list[ClientRequest] = []
+        deferred: list[ClientRequest] = []
+        for req in batch:
+            (deferred if self.is_deferrable(req, barrier_write) else required).append(req)
+        return required, deferred
 
     def start(self) -> None:
         if self._task is None:
@@ -249,14 +353,67 @@ class CoalescingScheduler:
                         except asyncio.TimeoutError:
                             break
                         if nxt.fc == FC_WRITE_SINGLE:
-                            # 写在短窗内到达 => 屏障: 先完成本批读, 再派发该写
+                            # 写在短窗内到达 => 屏障: 先完成本批必读, 再派发该写
                             barrier_write = nxt
                             break
                         batch.append(nxt)
 
-                await self._handle_read_batch(batch)
-                if barrier_write is not None:
+                required, deferred = self.classify_batch(batch, barrier_write)
+                if deferred:
+                    self.events.add(
+                        "defer_read_classification",
+                        barrier_seq=barrier_write.seq,
+                        barrier_addr=barrier_write.addr,
+                        barrier_unit=barrier_write.unit,
+                        required_seqs=[r.seq for r in required],
+                        deferred_seqs=[r.seq for r in deferred],
+                        deferred_ranges=[
+                            {"seq": r.seq, "unit": r.unit, "addr": r.addr, "qty": r.qty}
+                            for r in deferred
+                        ],
+                    )
+                if barrier_write is not None and deferred:
+                    # 先对整批规划合读组件: 含必读成员的组件(连同搭车的延后读)
+                    # 在写前派发; 全部由延后读组成的组件留到写后补齐。
+                    deferred_seq_set = {r.seq for r in deferred}
+                    pre_components, held_components = self._classify_components(
+                        plan_read_components(batch, self.max_regs),
+                        deferred_seq_set,
+                    )
+                    # 写前合读若报 02, 搭车的延后成员会被暂缓, 并入写后补齐
+                    pending_from_pre = await self._handle_component_batch(
+                        pre_components,
+                        barrier_write=barrier_write,
+                        phase="pre_barrier",
+                        deferred_seqs=deferred_seq_set,
+                    )
                     await self._handle_write(barrier_write)
+                    # 写结果(应答或异常)回送后, 补齐被延后的读(含写前 02 暂缓的
+                    # 搭车成员), 再继续处理队列
+                    post_members = [
+                        m for c in held_components for m in c.members
+                    ] + pending_from_pre
+                    self.events.add(
+                        "deferred_read_dispatch",
+                        barrier_seq=barrier_write.seq,
+                        deferred_seqs=[r.seq for r in deferred],
+                        post_barrier_member_seqs=[m.seq for m in post_members],
+                    )
+                    if post_members:
+                        post_components = plan_read_components(
+                            post_members, self.max_regs
+                        )
+                        await self._handle_component_batch(
+                            post_components,
+                            barrier_write=None,
+                            phase="post_barrier",
+                            deferred_seqs=deferred_seq_set,
+                        )
+                else:
+                    # 无屏障写或无可延后读: 原路径, 整批按规划派发
+                    await self._handle_read_batch(batch)
+                    if barrier_write is not None:
+                        await self._handle_write(barrier_write)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # 派发循环不能因单个请求异常而退出
@@ -310,16 +467,110 @@ class CoalescingScheduler:
 
     # ---- 读批次 -----------------------------------------------------------
 
-    async def _handle_read_batch(self, batch: list[ClientRequest]) -> None:
+    def _classify_components(
+        self,
+        components: list[ReadComponent],
+        deferred_seqs: set[int],
+    ) -> tuple[list[ReadComponent], list[ReadComponent]]:
+        """按组件成员构成分类:
+
+        - 含至少一个必读成员的组件 => 写前组件(组件内的延后读"搭车"同一次合读);
+        - 全部成员都是延后读的组件 => 写后组件(写应答/异常回来后再补齐)。
+        """
+        pre: list[ReadComponent] = []
+        held: list[ReadComponent] = []
+        for comp in components:
+            if any(m.seq not in deferred_seqs for m in comp.members):
+                pre.append(comp)
+            else:
+                held.append(comp)
+        return pre, held
+
+    async def _handle_component_batch(
+        self,
+        components: list[ReadComponent],
+        *,
+        barrier_write: ClientRequest | None,
+        phase: str,
+        deferred_seqs: set[int] | None = None,
+    ) -> list[ClientRequest]:
+        """派发一组已经规划好的合读组件(写前阶段或写后补齐阶段)。
+
+        deferred_seqs 是 classify_batch 按"原始请求三条件"给出的分类结果,
+        合读组件只沿用该分类, 不再对合并后的大区间重新判定。
+
+        返回写前阶段因合读 02 被暂缓、需在写之后补齐拆读的成员。
+        """
+        if not components:
+            return []
+        deferred_seqs = deferred_seqs or set()
+        all_members = [m for c in components for m in c.members]
+        # 写前阶段只把本批组件内真正搭车的成员标记为 held; 写后阶段无 held
+        held_seqs = (
+            {m.seq for c in components for m in c.members if m.seq in deferred_seqs}
+            if phase == "pre_barrier" else set()
+        )
+        self.events.add(
+            "read_batch",
+            seq_list=[r.seq for r in all_members],
+            conn_list=[r.conn_id for r in all_members],
+            batch_size=len(all_members),
+            merged=any(len(c.members) > 1 for c in components),
+            phase=phase,
+            barrier_seq=barrier_write.seq if barrier_write is not None else None,
+            held_deferred_seqs=sorted(held_seqs),
+            merged_member_seqs=[
+                m.seq for c in components if len(c.members) > 1 for m in c.members
+            ],
+            components=[
+                {
+                    "unit": c.unit,
+                    "start": c.lo,
+                    "end": c.hi,
+                    "span": c.hi - c.lo,
+                    "chunks": c.chunks,
+                    "member_seqs": [m.seq for m in c.members],
+                    "member_ranges": [
+                        {"seq": m.seq, "addr": m.addr, "qty": m.qty, "tid": m.tid}
+                        for m in c.members
+                    ],
+                }
+                for c in components
+            ],
+        )
+        pending: list[ClientRequest] = []
+        for comp in components:
+            pending.extend(
+                await self._handle_component(
+                    comp,
+                    pre_barrier=phase == "pre_barrier",
+                    held_seqs=held_seqs,
+                )
+            )
+        return pending
+
+    async def _handle_read_batch(
+        self,
+        batch: list[ClientRequest],
+        *,
+        barrier_write: ClientRequest | None = None,
+        deferred_seqs: set[int] | None = None,
+    ) -> None:
+        """无延后分类时的常规批次路径(保持原写屏障语义)。"""
         components = plan_read_components(batch, self.max_regs)
-        merged = [c for c in components if len(c.members) > 1]
+        deferred_seqs = deferred_seqs or set()
         self.events.add(
             "read_batch",
             seq_list=[r.seq for r in batch],
             conn_list=[r.conn_id for r in batch],
             batch_size=len(batch),
-            merged=bool(merged),
-            merged_member_seqs=[m.seq for c in merged for m in c.members],
+            merged=any(len(c.members) > 1 for c in components),
+            phase="normal",
+            barrier_seq=barrier_write.seq if barrier_write is not None else None,
+            held_deferred_seqs=sorted(deferred_seqs),
+            merged_member_seqs=[
+                m.seq for c in components if len(c.members) > 1 for m in c.members
+            ],
             components=[
                 {
                     "unit": c.unit,
@@ -337,9 +588,27 @@ class CoalescingScheduler:
             ],
         )
         for comp in components:
-            await self._handle_component(comp)
+            await self._handle_component(
+                comp,
+                pre_barrier=barrier_write is not None,
+                held_seqs=deferred_seqs,
+            )
 
-    async def _handle_component(self, comp: ReadComponent) -> None:
+    async def _handle_component(
+        self,
+        comp: ReadComponent,
+        *,
+        pre_barrier: bool = False,
+        held_seqs: set[int] | None = None,
+    ) -> list[ClientRequest]:
+        """派发一个合读组件。
+
+        返回写前合读报 02 时被暂缓、需要在屏障写之后补齐拆读的成员;
+        其他情况返回空列表。
+        """
+        # pre_barrier=True: 本组件在屏障写之前派发; held_seqs 内的成员是
+        # "搭车"的可延后读(与必读读同组件)。合读报 02 时, 写前只拆必读成员。
+        held_seqs = held_seqs or set()
         # 先尝试整块合读(可能切成多个 <=125 的上游读)
         buffer: dict[int, int] = {}
         try:
@@ -351,6 +620,7 @@ class CoalescingScheduler:
                     qty=qty,
                     chunk_count=len(comp.chunks),
                     member_seqs=[m.seq for m in comp.members],
+                    hitchhiker_seqs=[m.seq for m in comp.members if m.seq in held_seqs],
                 )
                 regs = await self.upstream.read_holding_registers(start, qty, comp.unit)
                 self.events.add(
@@ -364,7 +634,29 @@ class CoalescingScheduler:
                     buffer[start + i] = value
         except ModbusError as exc:
             if exc.code == EXC_ILLEGAL_DATA_ADDRESS:
-                # 合读报非法地址: 在后续写入前拆读, 逐个原始请求重试
+                if pre_barrier:
+                    # 写前 02: 只拆必须先完成的读; 可延后成员留到写后批次再拆
+                    required_members = [m for m in comp.members if m.seq not in held_seqs]
+                    held_members = [m for m in comp.members if m.seq in held_seqs]
+                    self.events.add(
+                        "coalesce_illegal_address_split",
+                        unit=comp.unit,
+                        component_start=comp.lo,
+                        component_end=comp.hi,
+                        failed_chunk=next(
+                            (ch for ch in comp.chunks if ch[0] not in buffer),
+                            comp.chunks[0],
+                        ),
+                        code=exc.code,
+                        member_seqs=[m.seq for m in comp.members],
+                        split_now_seqs=[m.seq for m in required_members],
+                        split_held_seqs=[m.seq for m in held_members],
+                        pre_barrier=True,
+                    )
+                    await self._split_retry(required_members)
+                    # 搭车的延后成员不在写前拆, 交回主循环在写之后补齐
+                    return held_members
+                # 写后批次(无屏障): 全部成员逐个拆读
                 self.events.add(
                     "coalesce_illegal_address_split",
                     unit=comp.unit,
@@ -376,9 +668,12 @@ class CoalescingScheduler:
                     ),
                     code=exc.code,
                     member_seqs=[m.seq for m in comp.members],
+                    split_now_seqs=[m.seq for m in comp.members],
+                    split_held_seqs=[],
+                    pre_barrier=False,
                 )
                 await self._split_retry(comp.members)
-                return
+                return []
             self.events.add(
                 "coalesced_read_exception",
                 unit=comp.unit,
@@ -390,7 +685,7 @@ class CoalescingScheduler:
                     req.writer, req.write_lock, req.tid, req.unit,
                     build_exception_pdu(FC_READ_HOLDING, exc.code),
                 )
-            return
+            return []
         except Exception as exc:
             self.events.add(
                 "coalesced_read_failed",
@@ -405,7 +700,7 @@ class CoalescingScheduler:
                         FC_READ_HOLDING, EXC_GATEWAY_TARGET_NO_RESPONSE
                     ),
                 )
-            return
+            return []
 
         # 合读全部成功: 按各客户端原始区间切片, 用各自原始 TID 回送
         for req in comp.members:
@@ -431,6 +726,7 @@ class CoalescingScheduler:
                 delivered=ok,
                 source="coalesced",
             )
+        return []
 
     async def _split_retry(self, members: list[ClientRequest]) -> None:
         """拆读: 按接单顺序把每个原始读请求单独发往上游并回送各自结果。"""
@@ -502,13 +798,19 @@ class GatewayServer:
         *,
         window_ms: float = 20.0,
         max_regs: int = MAX_READ_REGS,
+        defer_ranges: dict[int, list[tuple[int, int]]] | None = None,
     ):
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.upstream = ModbusTcpClient(upstream_host, upstream_port)
         self.events = EventLog()
+        self.defer_ranges = defer_ranges or {}
         self.scheduler = CoalescingScheduler(
-            self.upstream, self.events, window_ms=window_ms, max_regs=max_regs
+            self.upstream,
+            self.events,
+            window_ms=window_ms,
+            max_regs=max_regs,
+            defer_ranges=self.defer_ranges,
         )
         self._server: asyncio.AbstractServer | None = None
         self._conn_counter = itertools.count(1)
@@ -524,6 +826,11 @@ class GatewayServer:
             upstream=f"{self.upstream.host}:{self.upstream.port}",
             window_ms=self.scheduler.window * 1000,
             max_regs=self.scheduler.max_regs,
+            defer_read_ranges={
+                str(unit): [list(r) for r in ranges]
+                for unit, ranges in self.defer_ranges.items()
+            },
+            defer_read_enabled=bool(self.defer_ranges),
         )
         return self._server
 

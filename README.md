@@ -5,6 +5,7 @@
 - **只转发功能码 03（读保持寄存器）和 06（写单寄存器）**；其他功能码在网关直接回异常 `01`，不上游。
 - **短窗合读**：同一合读窗口（默认 20 ms）内，地址**重叠或相邻**的 FC03 请求合并为一次（或若干次）上游读；单次上游读最多 **125** 个保持寄存器；各客户端仍收到**各自区间的数据和自己的原始事务号（TID）**。
 - **接单顺序即派发顺序，写是屏障**：按网关接单（字节到达）顺序编号；先到的读必须全部完成（含拆读重试）后才发写；写应答回来后才派发更晚到达的读。上游严格串行（同一时刻一个在飞事务），所以从站实收顺序可被完整核对。
+- **可延后读（写提前，可选）**：用 `GATEWAY_DEFER_READ_RANGES` 按 Unit ID 配置"可延后寄存器范围"。短窗内收到 FC06 时，先到的 FC03 只有同时满足**同站（Unit 相同）、整段落于配置范围、避开写入地址**三个条件才让行到写之后；其余读仍是写前必读。能搭上必读同一次合读的延后读随合读在写前取数（搭车），合读报 `02` 时写前只拆必读、延后成员写后再拆。**默认不配置即关闭，完全沿用原写屏障。**
 - **非法地址自动拆读**：合读块收到异常码 `02`（非法数据地址）时，在后续写入之前把该组拆成各原始读请求逐个重发；能单读成功的请求照常取数，确实非法的请求把 `02` 回给对应客户端。
 - **Docker Compose 一键起网关 + 本地从站**；FastAPI 提供试发并发/流水线读写、查看网关事件与**从站实收顺序**的接口，自带 `/docs`。
 
@@ -51,6 +52,15 @@ docker compose ps
 ```bash
 curl -s -X POST http://127.0.0.1:8000/trial/demo \
   -H 'Content-Type: application/json' -d '{}' | python3 -m json.tool
+```
+
+写提前（可延后读）演示——控制台下发温控设定值时少等无关点位轮询：
+
+```bash
+# compose 默认已带 GATEWAY_DEFER_READ_RANGES="1:40-59,80-99"
+curl -s -X POST http://127.0.0.1:8000/trial/defer-demo \
+  -H 'Content-Type: application/json' -d '{}' | python3 -m json.tool
+# 响应里的 checks.write_advanced_before_deferred / slave_sequence_matches 应为 true
 ```
 
 查看从站实收顺序：
@@ -104,6 +114,7 @@ bash scripts/check.sh
 | --- | --- |
 | `GET /health` | 配置自检（监听端口、上游、窗口、转发 FC） |
 | `POST /trial/demo` | 重置从站地图后运行固定脚本，返回各请求结果 + 网关事件 + 从站顺序 + 自动核对项 |
+| `POST /trial/defer-demo` | 写提前专项：自动配置从站非法区 48–51，验证延后让行/搭车/写前只拆必读，回传期望与实收序列及核对项 |
 | `POST /trial/run` | 自定义 `operations`（`read`/`write` 列表），`mode=pipelined`（单连接按序流水线，接单顺序严格等于列表顺序）或 `concurrent`（每操作一连接并发） |
 | `POST /trial/burst` | 生成重叠/相邻读链 + 屏障写的突发场景（默认地址段 100+，避开默认非法区） |
 | `POST /trial/read` / `POST /trial/write` | 单个试发 |
@@ -137,6 +148,30 @@ curl -s -X POST http://127.0.0.1:8000/trial/run -H 'Content-Type: application/js
 6. **顺序可核对**：上游客户端串行且每事务等待应答，从站日志的 `n` 即实收顺序；自测会把网关事件重建的上游调用序列与从站 `/order` 逐条比对，并按 accept `seq` 校验写屏障不变量。
 7. **容错**：上游传输错误重连重试一次；仍失败回网关异常 `0x0B`（目标无响应）；下游断连不影响已接单请求的上游派发与顺序。
 
+## 可延后读（写提前）语义详解
+
+控制台下发温控设定值（FC06）时，趋势图等无关点位的轮询不应挡住写。该特性默认关闭，用环境变量 `GATEWAY_DEFER_READ_RANGES` 按 Unit ID 开启：
+
+```
+GATEWAY_DEFER_READ_RANGES="unit:lo-hi,lo-hi;unit:lo-hi"
+# 例: "1:40-59,80-99;2:100-200"
+#   Unit 1 的闭区间 [40,59]、[80,99], Unit 2 的 [100,200] 内的读可延后; 留空关闭
+```
+
+短窗内收到 FC06（屏障写）时，对每个先到的 FC03 按**原始请求区间**做三条件判定（`CoalescingScheduler.is_deferrable`）：
+
+1. **同站**：读的 Unit ID 必须与写的 Unit ID 相同（跨 Unit 不让行）；
+2. **整段可延后**：读区间 `[addr, addr+qty)` 的每个寄存器都落在该 Unit 配置的某个闭区间内（部分落出即不可延后）；
+3. **避开写入地址**：读区间不覆盖写地址（覆盖则该读必须在写前完成）。
+
+派发规则：
+
+- 先对整批读规划合读组件（重叠/相邻合并、≤125 切块的规则不变）。
+- **含至少一个必读成员的组件在写前派发**；其中的可延后成员"搭车"同一次上游合读，在写前一并取数——即"能搭上必要读的同一次合读就一起取数"。
+- **全部由可延后读组成的组件不挡写**，在网关回送写结果（应答或异常）之后再补齐，然后才继续处理队列。
+- 写前合读回 `0x02` 时，**写前只对必读成员拆读**；搭车的可延后成员暂缓，写应答后随写后批次重新合读/拆读（确实非法的仍把 `02` 回给对应客户端）。
+- 事件流新增 `defer_read_classification`（必读/延后分组）、`deferred_read_dispatch`（写后补齐）；`read_batch` 带 `phase=pre_barrier/post_barrier/normal` 与 `held_deferred_seqs`；合读事件带 `hitchhiker_seqs`；拆读事件带 `pre_barrier`、`split_now_seqs`、`split_held_seqs`。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -144,7 +179,8 @@ curl -s -X POST http://127.0.0.1:8000/trial/run -H 'Content-Type: application/js
 | `GATEWAY_LISTEN_HOST/PORT` | `0.0.0.0` / `5020` | 网关 Modbus 监听 |
 | `SLAVE_HOST` / `SLAVE_MODBUS_PORT` | `slave` / `502`（compose） | 上游从站 |
 | `SLAVE_ADMIN_URL` | `http://slave:8081` | FastAPI 代理从站管理口 |
-| `COALESCE_WINDOW_MS` | `20` | 合读短窗毫秒；设 `0` 关闭批等待（仅已排队帧可能合并） |
+| `COALESCE_WINDOW_MS` | `20` | 合读短窗毫秒；窗内重叠/相邻读合并，窗内写作为屏障；设 `0` 关闭批等待（仅已排队帧可能合并） |
+| `GATEWAY_DEFER_READ_RANGES` | 空（关闭） | 可延后读配置，语法 `unit:lo-hi,lo-hi;unit:lo-hi`，如 `1:40-59,80-99`；留空沿用原写屏障 |
 | `TRIAL_GATEWAY_HOST/PORT` | `127.0.0.1` / `5020` | `/trial/*` 回连网关的地址 |
 | `SLAVE_ILLEGAL_RANGES` | `12-15` | 从站非法闭区间，逗号分隔，如 `12-15,30-31` |
 | `SLAVE_INIT_REGISTERS` | 空 | 初始寄存器 `addr=value;...`，值支持 `0x` |
@@ -153,8 +189,8 @@ curl -s -X POST http://127.0.0.1:8000/trial/run -H 'Content-Type: application/js
 ## 自测
 
 ```bash
-bash scripts/check.sh                 # 编译 + 50 项进程内断言
-python scripts/selftest.py http      # 对已启动栈的 16 项黑盒断言
+bash scripts/check.sh                 # 编译 + 81 项进程内断言
+python scripts/selftest.py http      # 对已启动栈的 21 项黑盒断言
 ```
 
 存档的实测输出见 `docs/selftest-inproc.log`、`docs/selftest-http.log`、

@@ -44,6 +44,34 @@ DEMO_OPERATIONS: list[dict[str, Any]] = [
     {"op": "read", "addr": 0, "qty": 4, "label": "R4-写后读0-3"},
 ]
 
+# 写提前(可延后读)演示场景。
+# 配套网关配置(见 docker-compose.yml): GATEWAY_DEFER_READ_RANGES="1:40-59,80-99"
+# 配套从站非法区间(由 /trial/defer-demo 自动设置): SLAVE 侧 48-51 非法。
+# 短窗内到达顺序(单连接流水线 => 接单顺序即列表顺序):
+#   D1 读 40..47 (落在可延后范围 [40,59], 不覆盖写地址)      -> 可延后
+#   D2 读 48..51 (同上, 区间含非法 48..51)                   -> 可延后
+#   N1 读 20..23 (不在任何可延后范围)                        -> 必读, 单独合读
+#   H1 读 56..59 (可延后) 与 N2 读 60..63 (必读, 相邻)        -> 同组件合读, H1 搭车
+#   W1 写 300=0x77AA                                        -> 屏障写(提前)
+#   D3 读 80..83 (可延后, 写之后才入窗)                      -> 写后正常批
+# 写前上游序列预期: FC03 20/4(N1 必读) -> FC03 56/8(N2 必读 + H1 搭车)
+#                   -> FC06 300(写提前, D1/D2 这两个无关点位尚未上游)
+# 写后补齐:        FC03 40/12(D1+D2 相邻合读, 含非法 -> 02)
+#                   -> 拆 40/8(ok)、拆 48/4(02)
+# D3 在写应答后才由调度器从队列取出, 属独立窗口: FC03 80/4
+DEFER_DEMO_OPERATIONS: list[dict[str, Any]] = [
+    {"op": "read", "addr": 40, "qty": 8, "label": "D1-可延后读40-47"},
+    {"op": "read", "addr": 48, "qty": 4, "label": "D2-可延后且含非法48-51"},
+    {"op": "read", "addr": 20, "qty": 4, "label": "N1-必读不在配置范围20-23"},
+    {"op": "read", "addr": 56, "qty": 4, "label": "H1-可延后读56-59"},
+    {"op": "read", "addr": 60, "qty": 4, "label": "N2-必读相邻60-63"},
+    {"op": "write", "addr": 300, "value": 0x77AA, "label": "W1-温控设定写300"},
+    {"op": "read", "addr": 80, "qty": 4, "label": "D3-写后到达读80-83"},
+]
+
+# /trial/defer-demo 需要从站配合的非法闭区间
+DEFER_DEMO_ILLEGAL_RANGES: list[list[int]] = [[48, 51]]
+
 
 @dataclass
 class OpResult:

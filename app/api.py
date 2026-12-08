@@ -29,8 +29,14 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .gateway import GatewayServer
-from .trial import DEMO_OPERATIONS, burst_operations, run_operations
+from .gateway import GatewayServer, parse_defer_ranges
+from .trial import (
+    DEFER_DEMO_ILLEGAL_RANGES,
+    DEFER_DEMO_OPERATIONS,
+    DEMO_OPERATIONS,
+    burst_operations,
+    run_operations,
+)
 
 # ---- 配置(全部可用环境变量覆盖) -------------------------------------------
 
@@ -44,6 +50,10 @@ SLAVE_ADMIN_URL = os.getenv(
     f"{os.getenv('SLAVE_ADMIN_PORT', '8081')}",
 ).rstrip("/")
 COALESCE_WINDOW_MS = float(os.getenv("COALESCE_WINDOW_MS", "20"))
+# 可延后读配置(按 Unit ID 指定可延后寄存器闭区间); 空 => 关闭, 沿用原写屏障
+# 语法: "unit:lo-hi,lo-hi;unit:lo-hi", 例如 "1:40-59,80-99;2:100-200"
+DEFER_READ_RANGES_TEXT = os.getenv("GATEWAY_DEFER_READ_RANGES", "")
+DEFER_READ_RANGES = parse_defer_ranges(DEFER_READ_RANGES_TEXT)
 TRIAL_GATEWAY_HOST = os.getenv("TRIAL_GATEWAY_HOST", "127.0.0.1")
 TRIAL_GATEWAY_PORT = int(os.getenv("TRIAL_GATEWAY_PORT", str(GATEWAY_LISTEN_PORT)))
 
@@ -59,6 +69,7 @@ async def lifespan(app: FastAPI):
         SLAVE_HOST,
         SLAVE_MODBUS_PORT,
         window_ms=COALESCE_WINDOW_MS,
+        defer_ranges=DEFER_READ_RANGES,
     )
     await gateway.start()
     try:
@@ -70,10 +81,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Modbus TCP 合读网关 · 试验与核对 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "只转发 FC03/FC06; 短窗合读重叠/相邻保持寄存器(单读<=125); "
-        "按接单顺序以写为屏障; 合读遇非法地址(02)自动拆读。"
+        "按接单顺序以写为屏障; 合读遇非法地址(02)自动拆读; "
+        "可按 Unit ID 配置可延后读寄存器范围, 让短窗内的 FC06 写提前。"
     ),
     lifespan=lifespan,
 )
@@ -157,6 +169,14 @@ class DemoRequest(BaseModel):
     include_trace: bool = True
 
 
+class DeferDemoRequest(BaseModel):
+    # 默认把从站非法区间切到 48-51 并清空顺序, 保证演示可重复
+    configure_slave: bool = True
+    clear_order: bool = True
+    mode: str = Field("pipelined", pattern="^(pipelined|concurrent)$")
+    include_trace: bool = True
+
+
 # ---- 基础接口 ---------------------------------------------------------------
 
 @app.get("/health", tags=["meta"])
@@ -170,6 +190,12 @@ async def health() -> dict[str, Any]:
         "coalesce_window_ms": COALESCE_WINDOW_MS,
         "max_read_registers": 125,
         "forwarded_fc": [3, 6],
+        "defer_read_ranges": {
+            str(unit): [list(r) for r in ranges]
+            for unit, ranges in DEFER_READ_RANGES.items()
+        },
+        "defer_read_enabled": bool(DEFER_READ_RANGES),
+        "defer_read_env": DEFER_READ_RANGES_TEXT,
     }
 
 
@@ -322,6 +348,75 @@ async def trial_demo(req: DemoRequest) -> dict[str, Any]:
     return resp
 
 
+@app.post("/trial/defer-demo", tags=["trial"])
+async def trial_defer_demo(req: DeferDemoRequest) -> dict[str, Any]:
+    """写提前演示: 配置好从站非法区后运行可延后读脚本, 回传全链路痕迹与核对。
+
+    需要网关以 GATEWAY_DEFER_READ_RANGES="1:40-59,80-99" 启动;
+    未配置时 checks.defer_feature_enabled=false, 写不会提前(沿用原屏障)。
+    """
+    if req.configure_slave:
+        await admin_proxy(
+            "/admin/illegal", "POST", {"ranges": DEFER_DEMO_ILLEGAL_RANGES}
+        )
+    if req.clear_order:
+        await admin_proxy("/order/clear", "POST", {})
+    marker = gateway.events.last_id() if gateway is not None else 0
+    results = await run_operations(
+        TRIAL_GATEWAY_HOST, TRIAL_GATEWAY_PORT,
+        [dict(op) for op in DEFER_DEMO_OPERATIONS], mode=req.mode,
+    )
+    # 期望从站实收序列:
+    # 写前: 必读 N1 合读 20/4; 必读 N2 与搭车 H1 相邻合读 56/8
+    #       -> 屏障写 FC06 300(先于 D1/D2 这两个无关点位轮询)
+    # 写后补齐: D1+D2 相邻合读 40/12(含非法 -> 02) -> 拆 40/8(ok)、拆 48/4(02)
+    # D3 在写应答后才入调度, 属独立窗口批次: 读 80/4
+    expected_slave_sequence = [
+        ("read", 20, 4),
+        ("read", 56, 8),
+        ("write", 300, 0x77AA),
+        ("read", 40, 12),
+        ("read", 40, 8),
+        ("read", 48, 4),
+        ("read", 80, 4),
+    ]
+    resp: dict[str, Any] = {
+        "scenario": "deferrable_reads_let_fc06_write_advance_with_hitchhike_and_pre_barrier_split",
+        "defer_feature_enabled": bool(DEFER_READ_RANGES),
+        "defer_read_ranges": {
+            str(unit): [list(r) for r in ranges]
+            for unit, ranges in DEFER_READ_RANGES.items()
+        },
+        "mode": req.mode,
+        "results": [r.to_dict() for r in results],
+        "checks": _defer_demo_checks(results),
+        "expected_slave_sequence": [
+            {"fc": fc, "addr": addr, "arg": arg}
+            for fc, addr, arg in expected_slave_sequence
+        ],
+    }
+    if req.include_trace:
+        trace = await _trace_snapshot(marker, include_slave_order=True)
+        resp.update(trace)
+        order = trace.get("slave_order", {}).get("order", [])
+        actual = [
+            ("write" if e["fc"] == 6 else "read", e["addr"],
+             e["value"] if e["fc"] == 6 else e["qty"])
+            for e in order
+        ]
+        resp["actual_slave_sequence"] = [
+            {"fc": fc, "addr": addr, "arg": arg} for fc, addr, arg in actual
+        ]
+        resp["checks"]["slave_sequence_matches"] = actual == expected_slave_sequence
+        # 写提前的直接证据: 从站实收中写的位置早于两个可延后读 D1/D2 的任何上游读
+        write_n = next((e["n"] for e in order if e["fc"] == 6), None)
+        d_reads_n = [e["n"] for e in order if e["fc"] == 3 and e["addr"] in (40, 48)]
+        resp["checks"]["write_advanced_before_deferred"] = bool(
+            write_n is not None and d_reads_n and all(write_n < n for n in d_reads_n)
+        )
+    return resp
+
+
 def _demo_checks(results: list[Any]) -> dict[str, Any]:
     by_label = {r.label: r for r in results}
     r1 = by_label.get("R1-趋势图读0-7")
@@ -335,6 +430,41 @@ def _demo_checks(results: list[Any]) -> dict[str, Any]:
         "R3_illegal_exception_02": bool(r3 and not r3.ok and r3.exception_code == 2),
         "W1_write_ok": bool(w1 and w1.ok),
         "R4_data_correct": bool(r4 and r4.ok and r4.data == [a + 1 for a in range(0, 4)]),
+        "original_tids_preserved": all(r.client_tid for r in results),
+    }
+
+
+# 写提前演示在从站侧期望的实收序列(与 DEFER_DEMO_OPERATIONS 对应, 在端点内构造)
+
+
+def _defer_demo_checks(results: list[Any]) -> dict[str, Any]:
+    """写提前演示的客户端结果自动核对。"""
+    by_label = {r.label: r for r in results}
+    d1 = by_label.get("D1-可延后读40-47")
+    d2 = by_label.get("D2-可延后且含非法48-51")
+    n1 = by_label.get("N1-必读不在配置范围20-23")
+    h1 = by_label.get("H1-可延后读56-59")
+    n2 = by_label.get("N2-必读相邻60-63")
+    w1 = by_label.get("W1-温控设定写300")
+    d3 = by_label.get("D3-写后到达读80-83")
+    return {
+        "D1_deferred_data_correct": bool(
+            d1 and d1.ok and d1.data == [a + 1 for a in range(40, 48)]
+        ),
+        "D2_deferred_illegal_02": bool(d2 and not d2.ok and d2.exception_code == 2),
+        "N1_required_data_correct": bool(
+            n1 and n1.ok and n1.data == [a + 1 for a in range(20, 24)]
+        ),
+        "H1_hitchhiker_data_correct": bool(
+            h1 and h1.ok and h1.data == [a + 1 for a in range(56, 60)]
+        ),
+        "N2_required_data_correct": bool(
+            n2 and n2.ok and n2.data == [a + 1 for a in range(60, 64)]
+        ),
+        "W1_write_ok": bool(w1 and w1.ok),
+        "D3_after_write_data_correct": bool(
+            d3 and d3.ok and d3.data == [a + 1 for a in range(80, 84)]
+        ),
         "original_tids_preserved": all(r.client_tid for r in results),
     }
 
